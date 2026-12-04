@@ -125,7 +125,8 @@ func TestVerifyRejects(t *testing.T) {
 		want error
 	}{
 		{"empty", "", now, ErrMalformed},
-		{"another prefix", "gt2" + goldenLogin[3:], now, ErrMalformed},
+		{"an unknown prefix", "gt9" + goldenLogin[3:], now, ErrMalformed},
+		{"gt2 for an Ed25519 key", "gt2" + goldenLogin[3:], now, ErrAlgorithm},
 		{"two parts", strings.Join(strings.Split(goldenLogin, ".")[:2], "."), now, ErrMalformed},
 		{"oversized", "gt1." + strings.Repeat("A", MaxLen) + ".AA", now, ErrMalformed},
 		{"a tampered signature", string(tampered), now, ErrSignature},

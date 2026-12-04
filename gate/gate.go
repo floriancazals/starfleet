@@ -17,9 +17,13 @@
 package gate
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -33,8 +37,17 @@ import (
 // The wire format, which gate owns and this file only reads.
 const (
 	// Prefix names the format and the algorithm at once, and it is part of the
-	// signed bytes: a future gt2 signature can never be replayed as a gt1 one.
-	Prefix = "gt1"
+	// signed bytes: a gt2 signature can never be replayed as a gt1 one.
+	Prefix = "gt1" // Ed25519
+	// PrefixRSA is the format gate signs since 2026-12-04: RSA-PSS, SHA-256, salt
+	// as long as the hash. The NSA advisory of 2026-12-02 put EdDSA and the 256-bit
+	// curves on the list to leave; RSA is the interim the standard library offers.
+	//
+	// THE KEY DECIDES THE ALGORITHM, NEVER THE TICKET: the kid picks a key, the
+	// key's type fixes which prefix is accepted, and a mismatch is ErrAlgorithm.
+	PrefixRSA = "gt2"
+	// MinRSABits is the smallest RSA key GATE_PUBLIC_KEYS may hold (CNSA's floor).
+	MinRSABits = 3072
 	// Version is the payload version this verifier accepts. Anything else is
 	// refused rather than guessed — while UNKNOWN FIELDS are ignored, which is
 	// what lets gate add a claim without breaking a copy that is a version behind.
@@ -80,7 +93,13 @@ var (
 	ErrIncomplete  = errors.New("gate ticket: missing a required field")
 	ErrKind        = errors.New("gate ticket: not the expected payload")
 	ErrState       = errors.New("gate: this sign-in did not start in this browser")
+	ErrAlgorithm   = errors.New("gate ticket: prefix does not match the key's algorithm")
 )
+
+// pss is the one RSA-PSS parameter set of the format, fixed rather than inferred
+// from the signature: accepting "whatever salt length is there" would be
+// negotiating, which this format exists not to do.
+var pss = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}
 
 // Login is gate's statement that a browser is an account and may enter this app.
 type Login struct {
@@ -125,7 +144,8 @@ type Config struct {
 	// Keys are the signing keys trusted, by id. A SET and not one key: appending
 	// the next key everywhere, then switching gate over, then dropping the old one
 	// is what makes a rotation a two-step deploy instead of a flag day.
-	Keys map[string]ed25519.PublicKey
+	// Each value is an ed25519.PublicKey (gt1) or an *rsa.PublicKey (gt2).
+	Keys map[string]crypto.PublicKey
 	// SessionTTL is how long a session opened by a gate ticket lives, and it does
 	// NOT slide. Gate is the authority on who may enter; a session that renewed
 	// itself forever would outlive that authority, so it expires and the browser
@@ -254,7 +274,7 @@ func (c *Config) open(raw string, dst any) error {
 		return ErrMalformed
 	}
 	parts := strings.Split(raw, ".")
-	if len(parts) != 3 || parts[0] != Prefix || parts[1] == "" || parts[2] == "" {
+	if len(parts) != 3 || (parts[0] != Prefix && parts[0] != PrefixRSA) || parts[1] == "" || parts[2] == "" {
 		return ErrMalformed
 	}
 	body, err := enc.DecodeString(parts[1])
@@ -262,7 +282,7 @@ func (c *Config) open(raw string, dst any) error {
 		return ErrMalformed
 	}
 	sig, err := enc.DecodeString(parts[2])
-	if err != nil || len(sig) != ed25519.SignatureSize {
+	if err != nil {
 		return ErrMalformed
 	}
 	var head struct {
@@ -272,13 +292,44 @@ func (c *Config) open(raw string, dst any) error {
 		return ErrMalformed
 	}
 	pub, ok := c.Keys[head.Kid]
-	if !ok || len(pub) != ed25519.PublicKeySize {
+	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownKey, head.Kid)
 	}
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
-		return ErrSignature
+	if err := verify(pub, parts[0], parts[0]+"."+parts[1], sig, head.Kid); err != nil {
+		return err
 	}
 	return json.Unmarshal(body, dst)
+}
+
+// verify checks sig over signed with pub, after making sure the prefix is the one
+// pub's type calls for.
+func verify(pub crypto.PublicKey, prefix, signed string, sig []byte, kid string) error {
+	switch k := pub.(type) {
+	case ed25519.PublicKey:
+		if prefix != Prefix {
+			return fmt.Errorf("%w: %s for Ed25519 key %q", ErrAlgorithm, prefix, kid)
+		}
+		if len(k) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
+			return ErrMalformed
+		}
+		if !ed25519.Verify(k, []byte(signed), sig) {
+			return ErrSignature
+		}
+	case *rsa.PublicKey:
+		if prefix != PrefixRSA {
+			return fmt.Errorf("%w: %s for RSA key %q", ErrAlgorithm, prefix, kid)
+		}
+		if len(sig) != k.Size() {
+			return ErrMalformed
+		}
+		h := sha256.Sum256([]byte(signed))
+		if rsa.VerifyPSS(k, crypto.SHA256, h[:], sig, pss) != nil {
+			return ErrSignature
+		}
+	default:
+		return fmt.Errorf("%w: %q has an unsupported type %T", ErrUnknownKey, kid, pub)
+	}
+	return nil
 }
 
 func (c *Config) checkAudienceAndWindow(v int, aud string, iat, exp int64, now time.Time) error {
@@ -301,9 +352,10 @@ func (c *Config) checkAudienceAndWindow(v int, aud string, iat, exp int64, now t
 }
 
 // ParsePublicKeys reads "kid:base64url kid2:base64url" (commas, spaces or newlines
-// separate entries).
-func ParsePublicKeys(s string) (map[string]ed25519.PublicKey, error) {
-	out := map[string]ed25519.PublicKey{}
+// separate entries). A key is 32 bytes (Ed25519, base64url or hex) or an RSA key
+// in PKIX DER, base64, of MinRSABits at least — what gate's -genkey prints.
+func ParsePublicKeys(s string) (map[string]crypto.PublicKey, error) {
+	out := map[string]crypto.PublicKey{}
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
 	}) {
@@ -311,16 +363,54 @@ func ParsePublicKeys(s string) (map[string]ed25519.PublicKey, error) {
 		if !ok || kid == "" || raw == "" {
 			return nil, fmt.Errorf("GATE_PUBLIC_KEYS: %q is not kid:key", field)
 		}
-		b, err := decodeKey(raw)
+		pub, err := parsePublicKey(raw)
 		if err != nil {
 			return nil, fmt.Errorf("GATE_PUBLIC_KEYS: key %q: %w", kid, err)
 		}
 		if _, dup := out[kid]; dup {
 			return nil, fmt.Errorf("GATE_PUBLIC_KEYS: %q appears twice", kid)
 		}
-		out[kid] = ed25519.PublicKey(b)
+		out[kid] = pub
 	}
 	return out, nil
+}
+
+func parsePublicKey(raw string) (crypto.PublicKey, error) {
+	if b, err := decodeKey(raw); err == nil {
+		return ed25519.PublicKey(b), nil
+	}
+	der, err := decodeLong(raw)
+	if err != nil {
+		return nil, errors.New("neither 32 bytes of base64url or hex (Ed25519) nor base64 PKIX (RSA)")
+	}
+	k, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, err
+	}
+	rk, ok := k.(*rsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("PKIX holds a %T, want RSA", k)
+	}
+	if rk.N.BitLen() < MinRSABits {
+		return nil, fmt.Errorf("RSA key is %d bits, want %d at least", rk.N.BitLen(), MinRSABits)
+	}
+	return rk, nil
+}
+
+// decodeLong reads a DER blob in base64, URL or standard alphabet, padded or not.
+func decodeLong(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	for _, dec := range []func(string) ([]byte, error){
+		enc.DecodeString,
+		base64.URLEncoding.DecodeString,
+		base64.RawStdEncoding.DecodeString,
+		base64.StdEncoding.DecodeString,
+	} {
+		if b, err := dec(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("not base64")
 }
 
 // decodeKey accepts base64url (padded or not) or hex, and insists on the exact
