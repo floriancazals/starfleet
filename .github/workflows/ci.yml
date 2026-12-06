@@ -6,6 +6,7 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore: ["CLAUDE.md"]
   pull_request:
 
 concurrency:
