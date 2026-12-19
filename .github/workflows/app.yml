@@ -71,9 +71,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Pas `go-version-file` : un go.mod qui écrit `go 1.26.0` (ce que fait
+      # `go get`) y épinglerait 1.26.0, et govulncheck signalerait des failles
+      # de la bibliothèque standard que l'image, construite sur le dernier
+      # 1.26.x, n'a pas.
+      - id: go
+        run: echo "mineure=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: ${{ steps.go.outputs.mineure }}.x
           check-latest: true
           cache: true
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
