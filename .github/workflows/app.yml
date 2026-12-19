@@ -14,6 +14,11 @@ name: app
 # l'étage de build tourne sur l'architecture du runner et ne fait que
 # cross-compiler. Ce que la CI fait s'arrête au registre ; autodeploy.sh (dépôt
 # `servers`) voit l'image neuve dans les cinq minutes et bascule sans coupure.
+#
+# Chaque app ajoute aussi un `schedule:` hebdomadaire dans son ci.yml (un
+# workflow appelé ne peut pas le déclarer pour elle) : l'image est reconstruite
+# sans changement de code, avec les derniers correctifs de Go et de l'image de
+# base, et le job `vulnerabilites` repasse sur les failles publiées depuis.
 
 on:
   workflow_call:
@@ -54,6 +59,24 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.12.2
+
+  # Les failles connues (base de vuln.go.dev) que le code de l'app atteint
+  # vraiment : govulncheck ne signale que les fonctions vulnérables appelées.
+  # Le job échoue alors en rouge, mais l'image n'en dépend pas : une alerte ne
+  # doit pas bloquer la reconstruction du lundi, qui apporte justement les
+  # correctifs de Go. `check-latest` : Go 1.26.x le plus récent, celui que
+  # golang:1.26-alpine met dans l'image, sinon govulncheck jugerait la
+  # bibliothèque standard d'une version plus ancienne.
+  vulnerabilites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   image:
     needs: verifier

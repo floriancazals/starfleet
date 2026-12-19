@@ -20,6 +20,20 @@ Et pour la CI : `.github/workflows/app.yml`, le workflow que chaque app appelle
 depuis son `ci.yml` (vérifier, puis publier l'image). La version de Go, celle du
 lint et les étapes se changent là.
 
+Le job `vulnerabilites` y passe govulncheck : il échoue si le code de l'app
+appelle une fonction vulnérable connue, sans bloquer l'image. Chaque app déclare
+en plus, dans son `ci.yml`, une reconstruction hebdomadaire (un workflow appelé
+ne peut pas déclarer de `schedule` pour l'appelant) :
+
+```yaml
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # lundi, minute propre à chaque app
+```
+
+L'image est alors reconstruite sans changement de code, avec le dernier Go
+1.26.x et la dernière image de base, et autodeploy la bascule.
+
 ### Ce qui ne sort jamais
 
 `backup` n'a aucun chemin réseau, et `notify.Telegram` comme `notify.Bot` ne
